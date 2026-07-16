@@ -6,23 +6,19 @@ import tempfile
 import threading
 import platform
 from pathlib import Path
+from typing import Optional
 import numpy as np
 import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
-from openai import OpenAI
 import speech_recognition as sr
+import requests
 
 # -----------------------------
 # Load Configuration
 # -----------------------------
 load_dotenv()
-openai_api_key = os.getenv("OPENAI_API_KEY")
-openai_chat_model = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini")
-
-mistral_api_key = os.getenv("MISTRAL_API_KEY")
-mistral_chat_model = os.getenv("MISTRAL_CHAT_MODEL", "mistral-large-latest")
-mistral_api_base = os.getenv("MISTRAL_API_BASE", "https://api.mistral.ai/v1")
+DEFAULT_BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
 
 # -----------------------------
 # Utterance Detector
@@ -196,6 +192,52 @@ div[data-testid="stButton"] button:hover {
     color: #eab308;
     font-weight: 500;
 }
+
+/* Floating Action Button (FAB) for Start/Stop Listening */
+.st-key-start_listen_btn, .st-key-stop_listen_btn {
+    position: fixed !important;
+    bottom: 25px !important;
+    right: 25px !important;
+    z-index: 999999 !important;
+    width: auto !important;
+}
+
+.st-key-start_listen_btn button, .st-key-stop_listen_btn button {
+    box-shadow: 0 4px 15px rgba(0, 0, 0, 0.4) !important;
+    border-radius: 30px !important;
+    font-size: 14px !important;
+    font-weight: 600 !important;
+    padding: 10px 20px !important;
+    height: 46px !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    transition: all 0.2s ease-in-out !important;
+}
+
+.st-key-start_listen_btn button {
+    background: #1e293b !important;
+    border: 1px solid #3b82f6 !important;
+    color: #3b82f6 !important;
+}
+
+.st-key-start_listen_btn button:hover {
+    background: #3b82f6 !important;
+    color: white !important;
+    transform: scale(1.05) !important;
+}
+
+.st-key-stop_listen_btn button {
+    background: #ef4444 !important;
+    border: 1px solid #ef4444 !important;
+    color: white !important;
+}
+
+.st-key-stop_listen_btn button:hover {
+    background: #dc2626 !important;
+    border-color: #dc2626 !important;
+    transform: scale(1.05) !important;
+}
 </style>
 """,
     unsafe_allow_html=True
@@ -356,15 +398,93 @@ def post_process_transcript(text: str) -> str:
     return result
 
 # -----------------------------
+# Call Backend Stream Helper
+# -----------------------------
+def call_backend_stream(
+    backend_url: str,
+    input_type: str,
+    text: Optional[str] = None,
+    audio_bytes: Optional[bytes] = None,
+    provider: str = "OpenAI",
+    model: Optional[str] = None,
+    stt_engine: str = "OpenAI Whisper",
+    stt_language: str = "en-IN",
+    system_prompt: str = "",
+    max_tokens: int = 400,
+):
+    import requests
+    payload = {
+        "input_type": input_type,
+        "text": text,
+        "provider": provider,
+        "model": model,
+        "stt_engine": stt_engine,
+        "stt_language": stt_language,
+        "system_prompt": system_prompt,
+        "max_tokens": str(max_tokens),
+    }
+    
+    files = None
+    if input_type == "audio" and audio_bytes:
+        files = {
+            "audio": ("utterance.wav", audio_bytes, "audio/wav")
+        }
+        
+    try:
+        response = requests.post(
+            f"{backend_url.rstrip('/')}/api/process",
+            data=payload,
+            files=files,
+            stream=True,
+            timeout=120
+        )
+        
+        if response.status_code != 200:
+            yield ("error", f"⚠️ Backend Error ({response.status_code}): {response.text}")
+            return
+            
+        buffer = ""
+        transcript_found = False
+        
+        for chunk in response.iter_content(chunk_size=512):
+            if not chunk:
+                continue
+            chunk_str = chunk.decode("utf-8", errors="ignore")
+            
+            if input_type == "audio" and not transcript_found:
+                buffer += chunk_str
+                if "[TRANSCRIPT_END]\n" in buffer:
+                    parts = buffer.split("[TRANSCRIPT_END]\n", 1)
+                    header = parts[0].strip()
+                    
+                    if header.startswith("TRANSCRIPT:"):
+                        transcribed = header[len("TRANSCRIPT:"):]
+                    else:
+                        transcribed = header
+                        
+                    transcript_found = True
+                    yield ("transcript", transcribed)
+                    
+                    llm_part = parts[1]
+                    if llm_part:
+                        yield ("llm", llm_part)
+                else:
+                    # Still buffering transcript header
+                    pass
+            else:
+                yield ("llm", chunk_str)
+                
+    except Exception as e:
+        yield ("error", f"⚠️ Connection Error: {str(e)}")
+
+# -----------------------------
 # Loopback Recording Class
 # -----------------------------
 class LoopbackRecorder:
-    def __init__(self, state_dict, active_provider, active_model, active_key, active_base=None):
+    def __init__(self, state_dict, active_provider, active_model):
         self.state = state_dict
         self.provider = active_provider
         self.model = active_model
-        self.key = active_key
-        self.base = active_base
         self.running = False
         self.thread = None
         
@@ -479,10 +599,9 @@ class LoopbackRecorder:
     def _handle_utterance(self, utterance_pcm):
         """
         Processes a captured audio utterance:
-        1. Transcribes it using Google STT (optimized for selected accent like en-IN).
-        2. Falls back to OpenAI Whisper if Google STT fails.
-        3. Instantly displays the transcribed text on the screen with a "Thinking..." status.
-        4. Streams the AI answer generation chunk-by-chunk in the background.
+        1. Transcribes it using Google STT locally (if chosen).
+        2. Offloads transcription to backend for Whisper/Sarvam.
+        3. Streams the AI answer generation from backend.
         """
         try:
             # Convert raw PCM bytes to WAV format since speech recognition libraries expect WAV containers
@@ -492,177 +611,134 @@ class LoopbackRecorder:
             engine = self.state.get("stt_engine", "Google STT (Free, Accent Optimized)")
             lang = self.state.get("stt_language", "en-IN")
             
-            # Write WAV audio to a temporary file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
-                tmp.write(utterance_wav)
-                tmp_path = tmp.name
-                
             text = None
-            try:
-                # OPTION A: Sarvam AI STT (Hinglish/Accent Optimized)
-                if "Sarvam AI" in engine:
-                    try:
-                        import requests
-                        sarvam_key = os.getenv("SARVAM_API_KEY")
-                        if not sarvam_key:
-                            raise ValueError("SARVAM_API_KEY not configured in .env file.")
-                        
-                        url = "https://api.sarvam.ai/speech-to-text"
-                        headers = {
-                            "api-subscription-key": sarvam_key
-                        }
-                        
-                        # Fetch parameters from env config with safe defaults
-                        stt_model = os.getenv("SARVAM_STT_MODEL", "saaras:v3")
-                        stt_lang = os.getenv("SARVAM_STT_LANGUAGE_CODE", "unknown")
-                        stt_mode = os.getenv("SARVAM_STT_MODE", "codemix")
-                        
-                        data = {
-                            "model": stt_model,
-                            "language_code": stt_lang,
-                            "mode": stt_mode
-                        }
-                        
-                        with open(tmp_path, "rb") as f:
-                            files = {
-                                "file": (os.path.basename(tmp_path), f, "audio/wav")
-                            }
-                            response = requests.post(url, headers=headers, files=files, data=data)
-                            
-                        if response.status_code == 200:
-                            result = response.json()
-                            text = result.get("transcript", "").strip()
-                            if text:
-                                print(f"STT Transcript (Sarvam): {text}")
-                        else:
-                            print(f"Sarvam AI STT API error {response.status_code}: {response.text}")
-                    except Exception as sarvam_err:
-                        print(f"Sarvam AI STT failed: {sarvam_err}. Falling back to Whisper...")
-
-                # OPTION B: Google Speech Recognition (Free, Accent Optimized)
-                elif "Google STT" in engine:
-                    try:
-                        import speech_recognition as sr
-                        r = sr.Recognizer()
-                        with sr.AudioFile(tmp_path) as source:
-                            audio_data = r.record(source)
-                        # recognize_google is utilized with language parameter (e.g., 'en-IN' for Indian accent)
-                        text = r.recognize_google(audio_data, language=lang)
-                        if text:
-                            text = text.strip()
-                            print(f"STT Transcript (Google): {text}")
-                    except Exception as google_err:
-                        print(f"Google STT failed: {google_err}. Falling back to Whisper...")
-                
-                # OPTION C: Fallback to OpenAI Whisper API (or if Whisper is explicitly chosen)
-                if not text:
-                    stt_api_key = openai_api_key if openai_api_key else self.key
-                    if not stt_api_key:
-                        print("No API key available for STT transcription.")
-                        return
-                    
-                    client = OpenAI(api_key=stt_api_key)
-                    with open(tmp_path, "rb") as audio_file:
-                        # Technical interview vocabulary list (direct equivalent to Apple's contextualStrings)
-                        tech_vocab = [
-                            "Swift", "SwiftUI", "UIKit", "DispatchQueue", "OperationQueue",
-                            "Kubernetes", "Docker", "React", "TypeScript", "GraphQL",
-                            "PostgreSQL", "Redis", "microservices", "REST API", "async await",
-                            "closures", "protocols", "generics", "dependency injection", "MVVM",
-                            "Combine", "CoreData", "WebSocket", "gRPC", "CI/CD", "Git", "Xcode",
-                            "ARC", "retain cycle", "weak self", "delegate pattern", "singleton"
-                        ]
-                        vocab_str = ", ".join(tech_vocab)
-                        
-                        prompt_text = (
-                            f"Technical meeting speech, programming interview. Accent: Indian English. Terms: {vocab_str}"
-                            if lang == "en-IN"
-                            else f"Technical meeting speech, programming interview. Terms: {vocab_str}"
-                        )
-                        
-                        transcript = client.audio.transcriptions.create(
-                            model="whisper-1",
-                            file=audio_file,
-                            language="en",
-                            prompt=prompt_text
-                        )
-                    text = transcript.text.strip()
-                    print(f"STT Transcript (Whisper): {text}")
-            finally:
-                # Ensure the temporary file is deleted even if transcription fails/raises errors
-                Path(tmp_path).unlink(missing_ok=True)
-                
-            if text:
-                text = post_process_transcript(text)
-                
-            # If nothing was transcribed, stop processing
-            if not text:
-                return
-                
-            print(f"STT Transcript: {text}")
+            
+            # OPTION A: Google STT (Free, Accent Optimized) - Run locally
+            if "Google STT" in engine:
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp:
+                    tmp.write(utterance_wav)
+                    tmp_path = tmp.name
+                try:
+                    import speech_recognition as sr
+                    r = sr.Recognizer()
+                    with sr.AudioFile(tmp_path) as source:
+                        audio_data = r.record(source)
+                    text = r.recognize_google(audio_data, language=lang)
+                    if text:
+                        text = text.strip()
+                        print(f"STT Transcript (Local Google): {text}")
+                except Exception as google_err:
+                    print("Local Google STT failed:", google_err)
+                finally:
+                    Path(tmp_path).unlink(missing_ok=True)
             
             # Create a unique ID for this transcript entry
             entry_id = str(uuid.uuid4())
             new_entry = {
                 "id": entry_id,
-                "text": text,
+                "text": text if text else "Processing speech...",
                 "answer": "Thinking...",
                 "generating": True,
                 "time": time.strftime("%H:%M:%S")
             }
-            # Append the entry immediately to the shared session state so it displays on screen without delay
+            # Append the entry immediately to the shared session state
             self.state["transcript"].append(new_entry)
             
-            # Generate answer using active LLM in background with real-time streaming
-            try:
-                llm_client = OpenAI(api_key=self.key, base_url=self.base) if self.base else OpenAI(api_key=self.key)
-                
-                # Fetch custom prompt and max tokens config from shared state
-                sys_prompt = self.state.get("system_prompt", "You are a helpful AI Interview Assistant. Provide clear, concise explanations, solutions, and code implementation with time/space complexities where appropriate. Format your response beautifully with clean markdown.")
-                max_tokens = self.state.get("max_tokens", 400)
-                
-                stream = llm_client.chat.completions.create(
-                    model=self.model,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": sys_prompt
-                        },
-                        {"role": "user", "content": text}
-                    ],
-                    max_tokens=max_tokens,
-                    stream=True
-                )
-                
-                full_answer = ""
-                for chunk in stream:
-                    content = chunk.choices[0].delta.content
-                    if content is not None:
-                        full_answer += content
-                        # Mutate the dictionary reference directly in-place to avoid Streamlit Context exceptions
-                        for item in self.state["transcript"]:
-                            if item.get("id") == entry_id:
-                                item["answer"] = full_answer
-                                break
-            except Exception as llm_err:
-                for item in self.state["transcript"]:
-                    if item.get("id") == entry_id:
-                        item["answer"] = f"⚠️ Failed to generate answer: {llm_err}"
-                        break
-            finally:
-                for item in self.state["transcript"]:
-                    if item.get("id") == entry_id:
-                        item["generating"] = False
-                        break
+            # Now call backend helper to process either text or audio
+            backend_url = self.state.get("backend_url", "http://localhost:8000")
+            provider = self.provider
+            model = self.model
+            sys_prompt = self.state.get("system_prompt", "")
+            max_tokens = self.state.get("max_tokens", 400)
             
+            input_type = "text" if text else "audio"
+            audio_data_to_send = None if text else utterance_wav
+            
+            stream = call_backend_stream(
+                backend_url=backend_url,
+                input_type=input_type,
+                text=text,
+                audio_bytes=audio_data_to_send,
+                provider=provider,
+                model=model,
+                stt_engine=engine,
+                stt_language=lang,
+                system_prompt=sys_prompt,
+                max_tokens=max_tokens
+            )
+            
+            full_answer = ""
+            for msg_type, val in stream:
+                if msg_type == "transcript":
+                    # Update text entry in transcript
+                    for item in self.state["transcript"]:
+                        if item.get("id") == entry_id:
+                            item["text"] = post_process_transcript(val)
+                            break
+                elif msg_type == "llm":
+                    full_answer += val
+                    for item in self.state["transcript"]:
+                        if item.get("id") == entry_id:
+                            item["answer"] = full_answer
+                            break
+                elif msg_type == "error":
+                    for item in self.state["transcript"]:
+                        if item.get("id") == entry_id:
+                            item["answer"] = val
+                            break
+                            
         except Exception as e:
             print("Error processing loopback utterance:", e)
+        finally:
+            # Mark generating as false
+            for item in self.state["transcript"]:
+                if item.get("id") == entry_id:
+                    item["generating"] = False
+                    break
 
 # -----------------------------
 # Sidebar Configuration Settings
 # -----------------------------
 with st.sidebar:
-    st.title("⚙️ LLM Settings")
+    st.title("⚙️ Connection & LLM Settings")
+    
+    # Backend URL Input
+    backend_url = st.text_input(
+        "Backend Server URL",
+        value=st.session_state.get("backend_url", DEFAULT_BACKEND_URL),
+        key="backend_url_input"
+    )
+    st.session_state.backend_url = backend_url
+    
+    # Check Health
+    backend_connected = False
+    health_data = {}
+    try:
+        health_res = requests.get(f"{backend_url.rstrip('/')}/health", timeout=2)
+        if health_res.status_code == 200:
+            backend_connected = True
+            health_data = health_res.json()
+    except Exception:
+        pass
+        
+    if backend_connected:
+        st.success("🟢 Connected to Backend")
+        # Display which keys are configured on backend for transparency
+        configured_keys = []
+        if health_data.get("openai_configured"):
+            configured_keys.append("OpenAI")
+        if health_data.get("mistral_configured"):
+            configured_keys.append("Mistral")
+        if health_data.get("sarvam_configured"):
+            configured_keys.append("Sarvam")
+        if configured_keys:
+            st.caption(f"Server Keys Active: {', '.join(configured_keys)}")
+    else:
+        st.error("🔴 Backend Disconnected")
+        st.caption("Please start/deploy the FastAPI backend and configure the URL.")
+        
+    st.write("---")
+    
     provider = st.selectbox(
         "Select AI Provider",
         options=["Mistral AI", "OpenAI"],
@@ -670,15 +746,13 @@ with st.sidebar:
     )
     
     if provider == "Mistral AI":
-        active_key = mistral_api_key
-        active_model = mistral_chat_model
-        active_base = mistral_api_base
-        st.info(f"Using Mistral AI model `{mistral_chat_model}`")
+        model_options = ["mistral-large-latest", "open-mixtral-8x22b", "mistral-small-latest"]
+        active_model = st.selectbox("Mistral Model", options=model_options, index=0)
+        st.info(f"Using Mistral model `{active_model}` on backend")
     else:
-        active_key = openai_api_key
-        active_model = openai_chat_model
-        active_base = None
-        st.info(f"Using OpenAI model `{openai_chat_model}`")
+        model_options = ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]
+        active_model = st.selectbox("OpenAI Model", options=model_options, index=0)
+        st.info(f"Using OpenAI model `{active_model}` on backend")
 
     st.write("---")
     st.subheader("🎙️ Speech-to-Text Settings")
@@ -739,34 +813,29 @@ with tab_manual:
     if st.button("Generate Answer", key="manual_generate_btn"):
         if not question.strip():
             st.warning("Please enter a question first.")
-        elif not active_key:
-            st.error(f"{provider} API key not found. Please set it in your `.env` file.")
+        elif not backend_connected:
+            st.error("Backend server is disconnected. Please check your Backend URL in the sidebar.")
         else:
             st.success(f"AI Answer ({provider})")
             with st.spinner("Thinking..."):
                 try:
-                    if active_base:
-                        client = OpenAI(api_key=active_key, base_url=active_base)
-                    else:
-                        client = OpenAI(api_key=active_key)
-                    
                     def response_generator():
-                        stream = client.chat.completions.create(
+                        stream = call_backend_stream(
+                            backend_url=backend_url,
+                            input_type="text",
+                            text=question.strip(),
+                            provider=provider,
                             model=active_model,
-                            messages=[
-                                {
-                                    "role": "system", 
-                                    "content": system_prompt
-                                },
-                                {"role": "user", "content": question}
-                            ],
-                            max_tokens=max_tokens_val,
-                            stream=True
+                            stt_engine=stt_engine,
+                            stt_language=stt_language,
+                            system_prompt=system_prompt,
+                            max_tokens=max_tokens_val
                         )
-                        for chunk in stream:
-                            content = chunk.choices[0].delta.content
-                            if content is not None:
-                                yield content
+                        for msg_type, val in stream:
+                            if msg_type == "llm":
+                                yield val
+                            elif msg_type == "error":
+                                yield val
                     st.write_stream(response_generator())
                 except Exception as e:
                     st.error(f"Failed to generate answer: {e}")
@@ -799,8 +868,8 @@ with tab_copilot:
     st.write("---")
     if not st.session_state.is_listening:
         if st.button("🎙️ Start Listening", key="start_listen_btn", use_container_width=True):
-            if not active_key:
-                st.error(f"API Key for {provider} not configured.")
+            if not backend_connected:
+                st.error("Backend server is disconnected. Please connect the backend before starting.")
             else:
                 # Reset state dict
                 st.session_state.copilot_state = {
@@ -810,15 +879,14 @@ with tab_copilot:
                     "stt_engine": stt_engine,
                     "stt_language": stt_language,
                     "system_prompt": system_prompt,
-                    "max_tokens": max_tokens_val
+                    "max_tokens": max_tokens_val,
+                    "backend_url": backend_url
                 }
                 
                 st.session_state.recorder = LoopbackRecorder(
                     state_dict=st.session_state.copilot_state,
                     active_provider=provider,
-                    active_model=active_model,
-                    active_key=active_key,
-                    active_base=active_base
+                    active_model=active_model
                 )
                 st.session_state.recorder.start()
                 st.session_state.is_listening = True
@@ -858,31 +926,30 @@ with tab_copilot:
                 item["generating"] = True
                 break
                 
-        def run_regeneration(t_list, key, model, base, sys_prompt, max_tokens):
+        def run_regeneration(t_list, backend_url, provider, model, sys_prompt, max_tokens):
             try:
-                llm_client = OpenAI(api_key=key, base_url=base) if base else OpenAI(api_key=key)
-                stream = llm_client.chat.completions.create(
+                stream = call_backend_stream(
+                    backend_url=backend_url,
+                    input_type="text",
+                    text=question_text,
+                    provider=provider,
                     model=model,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": sys_prompt
-                        },
-                        {"role": "user", "content": question_text}
-                    ],
-                    max_tokens=max_tokens,
-                    stream=True
+                    system_prompt=sys_prompt,
+                    max_tokens=max_tokens
                 )
                 
                 full_answer = ""
-                for chunk in stream:
-                    content = chunk.choices[0].delta.content
-                    if content is not None:
-                        full_answer += content
-                        # Mutate in-place directly on the reference
+                for msg_type, val in stream:
+                    if msg_type == "llm":
+                        full_answer += val
                         for item in t_list:
                             if item.get("id") == entry_id:
                                 item["answer"] = full_answer
+                                break
+                    elif msg_type == "error":
+                        for item in t_list:
+                            if item.get("id") == entry_id:
+                                item["answer"] = val
                                 break
             except Exception as llm_err:
                 print(f"Error in regeneration thread: {llm_err}")
@@ -898,7 +965,14 @@ with tab_copilot:
 
         threading.Thread(
             target=run_regeneration,
-            args=(transcript_ref, active_key, active_model, active_base, system_prompt, max_tokens_val),
+            args=(
+                transcript_ref,
+                st.session_state.backend_url,
+                provider,
+                active_model,
+                system_prompt,
+                max_tokens_val
+            ),
             daemon=True
         ).start()
 

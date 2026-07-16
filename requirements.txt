@@ -7,3 +7,6 @@ pyaudiowpatch; sys_platform == 'win32'
 numpy
 SpeechRecognition
 requests
+fastapi
+uvicorn
+python-multipart
