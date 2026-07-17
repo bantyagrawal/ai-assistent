@@ -26,7 +26,6 @@ app.add_middleware(
 
 # API Keys from Env
 openai_api_key = os.getenv("OPENAI_API_KEY")
-openai_chat_model = os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini")
 
 mistral_api_key = os.getenv("MISTRAL_API_KEY")
 mistral_chat_model = os.getenv("MISTRAL_CHAT_MODEL", "mistral-large-latest")
@@ -36,7 +35,6 @@ mistral_api_base = os.getenv("MISTRAL_API_BASE", "https://api.mistral.ai/v1")
 def health_check():
     return {
         "status": "healthy",
-        "openai_configured": bool(openai_api_key),
         "mistral_configured": bool(mistral_api_key),
         "sarvam_configured": bool(os.getenv("SARVAM_API_KEY"))
     }
@@ -99,7 +97,7 @@ async def stream_generator(
                     yield f"⚠️ Backend Error (Sarvam AI STT {response.status_code}): {response.text}\n[TRANSCRIPT_END]\n"
                     return
 
-            else:
+            elif "OpenAI Whisper" in stt_engine:
                 # Default STT: OpenAI Whisper
                 stt_api_key = openai_api_key
                 if not stt_api_key:
@@ -136,6 +134,9 @@ async def stream_generator(
                 loop = asyncio.get_event_loop()
                 transcript = await loop.run_in_executor(None, call_whisper)
                 transcribed_text = transcript.text.strip()
+            else:
+                yield f"⚠️ Backend Error: STT Engine '{stt_engine}' is not supported for server-side audio processing.\n[TRANSCRIPT_END]\n"
+                return
 
             if not transcribed_text:
                 yield "⚠️ Backend Error: Could not transcribe audio (no speech detected).\n[TRANSCRIPT_END]\n"
@@ -159,10 +160,13 @@ async def stream_generator(
             active_key = mistral_api_key
             active_model = model or mistral_chat_model
             active_base = mistral_api_base
-        else:
+        elif provider == "OpenAI":
             active_key = openai_api_key
-            active_model = model or openai_chat_model
+            active_model = model or os.getenv("OPENAI_CHAT_MODEL", "gpt-4o-mini")
             active_base = None
+        else:
+            yield f"⚠️ Backend Error: Provider '{provider}' is not supported or has been disabled."
+            return
 
         if not active_key:
             yield f"⚠️ Backend Error: API key for {provider} not configured on the backend server."
@@ -201,9 +205,9 @@ async def process_request(
     input_type: str = Form("text"),
     text: Optional[str] = Form(None),
     audio: Optional[UploadFile] = File(None),
-    provider: str = Form("OpenAI"),
+    provider: str = Form("Mistral AI"),
     model: Optional[str] = Form(None),
-    stt_engine: str = Form("OpenAI Whisper"),
+    stt_engine: str = Form("Google STT (Free, Accent Optimized)"),
     stt_language: str = Form("en-IN"),
     system_prompt: str = Form("You are a helpful AI Interview Assistant."),
     max_tokens: int = Form(400)

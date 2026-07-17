@@ -14,11 +14,28 @@ from dotenv import load_dotenv
 import speech_recognition as sr
 import requests
 
+pyaudio = None
+if platform.system() == "Windows":
+    try:
+        import pyaudiowpatch as pyaudio
+    except ImportError:
+        pass
+
+@st.cache_resource
+def get_pyaudio_instance():
+    if pyaudio is not None:
+        try:
+            return pyaudio.PyAudio()
+        except Exception as e:
+            print("Failed to initialize PyAudio:", e)
+    return None
+
 # -----------------------------
 # Load Configuration
 # -----------------------------
 load_dotenv()
 DEFAULT_BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
+
 
 # -----------------------------
 # Utterance Detector
@@ -405,9 +422,9 @@ def call_backend_stream(
     input_type: str,
     text: Optional[str] = None,
     audio_bytes: Optional[bytes] = None,
-    provider: str = "OpenAI",
+    provider: str = "Mistral AI",
     model: Optional[str] = None,
-    stt_engine: str = "OpenAI Whisper",
+    stt_engine: str = "Google STT (Free, Accent Optimized)",
     stt_language: str = "en-IN",
     system_prompt: str = "",
     max_tokens: int = 400,
@@ -446,7 +463,7 @@ def call_backend_stream(
         buffer = ""
         transcript_found = False
         
-        for chunk in response.iter_content(chunk_size=512):
+        for chunk in response.iter_content(chunk_size=None):
             if not chunk:
                 continue
             chunk_str = chunk.decode("utf-8", errors="ignore")
@@ -496,11 +513,13 @@ class LoopbackRecorder:
     def stop(self):
         self.running = False
         if self.thread:
-            self.thread.join(timeout=1.0)
+            self.thread.join(timeout=0.2)
             
     def _record_loop(self):
-        import pyaudiowpatch as pyaudio
-        p = pyaudio.PyAudio()
+        p = get_pyaudio_instance()
+        if not p:
+            print("PyAudio is not initialized or not supported on this platform.")
+            return
         try:
             # Locate default speakers loopback
             wasapi_info = p.get_host_api_info_by_type(pyaudio.paWASAPI)
@@ -594,7 +613,8 @@ class LoopbackRecorder:
         except Exception as e:
             print("Error in loopback recording thread:", e)
         finally:
-            p.terminate()
+            # Do not call p.terminate() since it is a cached resource
+            pass
             
     def _handle_utterance(self, utterance_pcm):
         """
@@ -741,24 +761,19 @@ with st.sidebar:
     
     provider = st.selectbox(
         "Select AI Provider",
-        options=["Mistral AI", "OpenAI"],
+        options=["Mistral AI"],
         index=0
     )
     
-    if provider == "Mistral AI":
-        model_options = ["mistral-large-latest", "open-mixtral-8x22b", "mistral-small-latest"]
-        active_model = st.selectbox("Mistral Model", options=model_options, index=0)
-        st.info(f"Using Mistral model `{active_model}` on backend")
-    else:
-        model_options = ["gpt-4o-mini", "gpt-4o", "gpt-3.5-turbo"]
-        active_model = st.selectbox("OpenAI Model", options=model_options, index=0)
-        st.info(f"Using OpenAI model `{active_model}` on backend")
+    model_options = ["mistral-large-latest", "open-mixtral-8x22b", "mistral-small-latest"]
+    active_model = st.selectbox("Mistral Model", options=model_options, index=0)
+    st.info(f"Using Mistral model `{active_model}` on backend")
 
     st.write("---")
     st.subheader("🎙️ Speech-to-Text Settings")
     stt_engine = st.selectbox(
         "Transcription Engine",
-        options=["OpenAI Whisper", "Sarvam AI (Hinglish/Accent Optimized)", "Google STT (Free, Accent Optimized)"],
+        options=["Google STT (Free, Accent Optimized)", "Sarvam AI (Hinglish/Accent Optimized)"],
         index=0
     )
     
@@ -861,7 +876,7 @@ with tab_copilot:
             "current_rms": 0.0,
             "rms_threshold": 72.0,
             "transcript": [],
-            "stt_engine": "OpenAI Whisper",
+            "stt_engine": "Google STT (Free, Accent Optimized)",
             "stt_language": "en-IN"
         }
 
@@ -904,17 +919,6 @@ with tab_copilot:
         st.session_state.copilot_state["stt_language"] = stt_language
         st.session_state.copilot_state["system_prompt"] = system_prompt
         st.session_state.copilot_state["max_tokens"] = max_tokens_val
-
-        # Live Volume Level Diagnostic Indicator from shared state dict
-        current_rms = st.session_state.copilot_state.get("current_rms", 0.0)
-        threshold = st.session_state.copilot_state.get("rms_threshold", 72.0)
-        
-        col_vol1, col_vol2 = st.columns([3, 1])
-        with col_vol1:
-            norm_vol = min(1.0, current_rms / 500.0)
-            st.progress(norm_vol)
-        with col_vol2:
-            st.write(f"🔉 {current_rms:.0f} / {threshold:.0f}")
 
     def regenerate_answer(entry_id, question_text):
         # Set generating status
@@ -976,66 +980,84 @@ with tab_copilot:
             daemon=True
         ).start()
 
-    st.write("---")
-    st.markdown("##### 📝 Meeting Transcript & Suggested Solutions")
-    
+    # Dynamic run interval for the fragment
     transcript_list = st.session_state.copilot_state.get("transcript", [])
-    if not transcript_list:
-        st.info("No questions captured yet. Start listening to process meeting audio.")
-    else:
-        # Display questions and solutions in chronological order (oldest at the top, newest at the bottom)
-        # to prevent older text from shifting and causing auto-scroll reading problems.
-        for item in transcript_list:
-            st.markdown(
-                f"""
-                <div class="transcript-card">
-                    <span class="timestamp">[{item['time']}] Interviewer question:</span><br>
-                    <strong>"{item['text']}"</strong>
-                </div>
-                """,
-                unsafe_allow_html=True
-            )
-            
-            # Allow user to edit the transcribed question and regenerate (placed before answer)
-            with st.expander("✏️ Edit Question & Resubmit", expanded=False):
-                edited_text = st.text_area(
-                    "Correct question text:",
-                    value=item["text"],
-                    key=f"edit_val_{item['id']}",
-                    label_visibility="collapsed"
-                )
-                if st.button("🔄 Resubmit", key=f"edit_btn_{item['id']}"):
-                    if edited_text.strip():
-                        regenerate_answer(item["id"], edited_text.strip())
-                        st.rerun()
+    active_generating = any(item.get("generating", False) for item in transcript_list)
+    run_interval = 0.5 if (st.session_state.is_listening or active_generating) else None
 
-            if item.get("generating", False) and item['answer'] == "Thinking...":
+    @st.fragment(run_every=run_interval)
+    def render_live_copilot():
+        # Live Volume Level Diagnostic Indicator from shared state dict
+        if st.session_state.is_listening:
+            current_rms = st.session_state.copilot_state.get("current_rms", 0.0)
+            threshold = st.session_state.copilot_state.get("rms_threshold", 72.0)
+            
+            col_vol1, col_vol2 = st.columns([3, 1])
+            with col_vol1:
+                norm_vol = min(1.0, current_rms / 500.0)
+                st.progress(norm_vol)
+            with col_vol2:
+                st.write(f"🔉 {current_rms:.0f} / {threshold:.0f}")
+
+        st.write("---")
+        st.markdown("##### 📝 Meeting Transcript & Suggested Solutions")
+        
+        t_list = st.session_state.copilot_state.get("transcript", [])
+        if not t_list:
+            st.info("No questions captured yet. Start listening to process meeting audio.")
+        else:
+            # Display questions and solutions in chronological order (oldest at the top, newest at the bottom)
+            for item in t_list:
                 st.markdown(
                     f"""
-                    <div style="margin-top: 8px; font-size: 0.9em; background: rgba(255,255,255,0.03); padding: 8px; border-radius: 5px;">
-                        <span class="generating-text">⏳ Thinking & generating answer...</span>
+                    <div class="transcript-card">
+                        <span class="timestamp">[{item['time']}] Interviewer question:</span><br>
+                        <strong>"{item['text']}"</strong>
                     </div>
                     """,
                     unsafe_allow_html=True
                 )
-            else:
-                if item.get("generating", False):
-                    st.markdown("💡 **Suggested Solution (Generating...):**")
-                else:
-                    st.markdown("**Suggested Solution:**")
-                st.markdown(item['answer'])
+                
+                # Allow user to edit the transcribed question and regenerate (placed before answer)
+                with st.expander("✏️ Edit Question & Resubmit", expanded=False):
+                    edited_text = st.text_area(
+                        "Correct question text:",
+                        value=item["text"],
+                        key=f"edit_val_{item['id']}",
+                        label_visibility="collapsed"
+                    )
+                    if st.button("🔄 Resubmit", key=f"edit_btn_{item['id']}"):
+                        if edited_text.strip():
+                            regenerate_answer(item["id"], edited_text.strip())
+                            st.rerun()
 
-    # Refresh the UI if we are listening or if any transcript item is currently generating/streaming
-    is_generating = any(item.get("generating", False) for item in transcript_list)
-    if st.session_state.get("is_listening", False) or is_generating:
-        if st.session_state.get("is_listening", False):
-            st.caption("🔴 Listening to device audio stream... UI will auto-refresh.")
-        else:
-            st.caption("⚡ Generating solution... UI will auto-refresh.")
-            
-        # Smooth fast-refresh when streaming response, slow-refresh otherwise to save CPU
-        if is_generating:
-            time.sleep(0.25)
-        else:
-            time.sleep(0.8)
-        st.rerun()
+                if item.get("generating", False) and item['answer'] == "Thinking...":
+                    st.markdown(
+                        f"""
+                        <div style="margin-top: 8px; font-size: 0.9em; background: rgba(255,255,255,0.03); padding: 8px; border-radius: 5px;">
+                            <span class="generating-text">⏳ Thinking & generating answer...</span>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+                else:
+                    if item.get("generating", False):
+                        st.markdown("💡 **Suggested Solution (Generating...):**")
+                    else:
+                        st.markdown("**Suggested Solution:**")
+                    st.markdown(item['answer'])
+
+        # Show status caption inside the fragment
+        current_generating = any(item.get("generating", False) for item in t_list)
+        if st.session_state.get("is_listening", False) or current_generating:
+            if st.session_state.get("is_listening", False):
+                st.caption("🔴 Listening to device audio stream... UI will auto-refresh.")
+            else:
+                st.caption("⚡ Generating solution... UI will auto-refresh.")
+
+        # Trigger full rerun once generation finishes to turn off interval polling
+        if run_interval is not None and not st.session_state.is_listening and not current_generating:
+            st.rerun()
+
+    # Call the fragment function to render the copilot area
+    render_live_copilot()

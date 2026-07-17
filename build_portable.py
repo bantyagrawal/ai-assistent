@@ -154,7 +154,7 @@ exec(code, globals())
     with open(os.path.join(app_release_dir, "launcher.py"), "w") as f:
         f.write(launcher_wrapper_content)
     
-    # 9. Copy .env config file
+    # 9. Copy .env config file and app.ico
     env_src = os.path.join(workspace_dir, ".env")
     if os.path.exists(env_src):
         print("Copying .env to release folder...")
@@ -163,6 +163,11 @@ exec(code, globals())
         print("Creating .env template in release folder...")
         with open(os.path.join(app_release_dir, ".env"), "w") as f:
             f.write("BACKEND_URL=http://localhost:8000\n")
+            
+    ico_src = os.path.join(workspace_dir, "app.ico")
+    if os.path.exists(ico_src):
+        print("Copying app.ico to release folder...")
+        shutil.copy(ico_src, os.path.join(app_release_dir, "app.ico"))
 
     # 10. Create Start.bat launcher
     print("Creating Start.bat launcher...")
@@ -172,18 +177,16 @@ exec(code, globals())
         f.write("title AI Interview Assistant Launcher\n")
         f.write("cd /d \"%~dp0\"\n")
         f.write("\n")
-        f.write(":: Create Desktop Shortcut if it doesn't exist\n")
+        f.write(":: Create or update Desktop Shortcut\n")
         f.write("set \"SHORTCUT_PATH=%USERPROFILE%\\Desktop\\AI Interview Assistant.lnk\"\n")
-        f.write("if not exist \"%SHORTCUT_PATH%\" (\n")
-        f.write("    echo Creating Desktop shortcut...\n")
-        f.write("    powershell -NoProfile -Command \"")
+        f.write("echo Creating or updating Desktop shortcut...\n")
+        f.write("powershell -NoProfile -Command \"")
         f.write("$WshShell = New-Object -ComObject WScript.Shell; ")
         f.write("$Shortcut = $WshShell.CreateShortcut('%SHORTCUT_PATH%'); ")
         f.write("$Shortcut.TargetPath = '%~dp0Start.bat'; ")
         f.write("$Shortcut.WorkingDirectory = '%~dp0'; ")
-        f.write("$Shortcut.IconLocation = '%~dp0python_env\\python.exe,0'; ")
+        f.write("$Shortcut.IconLocation = '%~dp0app.ico'; ")
         f.write("$Shortcut.Save()\"\n")
-        f.write(")\n")
         f.write("\n")
         f.write("echo Starting AI Interview Assistant (Obfuscated & Portable)...\n")
         f.write("start \"\" \".\\python_env\\python.exe\" launcher.py\n")
