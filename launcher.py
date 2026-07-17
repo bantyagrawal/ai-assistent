@@ -44,33 +44,21 @@ class WindowAPI:
 # ---------------------------------
 
 def start_streamlit():
-
-
+    import sys
     return subprocess.Popen(
-
         [
-
+            sys.executable,
+            "-m",
             "streamlit",
-
             "run",
-
             "app.py",
-
             "--server.port",
-
             str(PORT),
-
             "--server.headless",
-
             "true"
-
         ],
-
-
         stdout=subprocess.DEVNULL,
-
         stderr=subprocess.DEVNULL
-
     )
 
 
