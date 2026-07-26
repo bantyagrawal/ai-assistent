@@ -7,6 +7,6 @@ echo --------------------------------------------------
 python build_portable.py
 echo --------------------------------------------------
 echo   Build Completed!
-echo   Output folder: dist\AI_Interview_Assistant
+echo   Output folder: dist\AI_Assistant
 echo --------------------------------------------------
 pause

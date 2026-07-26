@@ -18,8 +18,8 @@ def setup_portable_env():
     # 1. Create build directories
     workspace_dir = os.path.dirname(os.path.abspath(__file__))
     dist_dir = os.path.join(workspace_dir, "dist")
-    app_release_dir = os.path.join(dist_dir, "AI_Interview_Assistant")
-    python_env_dir = os.path.join(app_release_dir, "python_env")
+    app_release_dir = os.path.join(dist_dir, "AI_Assistant")
+    python_env_dir = os.path.join(app_release_dir, "py")
     temp_dir = os.path.join(dist_dir, "temp")
     
     # Clean up previous builds to avoid conflicts
@@ -178,26 +178,40 @@ exec(code, globals())
         f.write("cd /d \"%~dp0\"\n")
         f.write("\n")
         f.write(":: Create or update Desktop Shortcut\n")
-        f.write("set \"SHORTCUT_PATH=%USERPROFILE%\\Desktop\\AI Interview Assistant.lnk\"\n")
         f.write("echo Creating or updating Desktop shortcut...\n")
         f.write("powershell -NoProfile -Command \"")
         f.write("$WshShell = New-Object -ComObject WScript.Shell; ")
-        f.write("$Shortcut = $WshShell.CreateShortcut('%SHORTCUT_PATH%'); ")
-        f.write("$Shortcut.TargetPath = '%~dp0Start.bat'; ")
+        f.write("$DesktopPath = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Desktop); ")
+        f.write("if (-not $DesktopPath) { try { $DesktopPath = $WshShell.SpecialFolders.Item('Desktop') } catch {} }; ")
+        f.write("if (-not $DesktopPath) { $DesktopPath = $env:USERPROFILE + '\\Desktop' }; ")
+        f.write("if (-not (Test-Path $DesktopPath)) { try { New-Item -ItemType Directory -Force -Path $DesktopPath | Out-Null } catch { $DesktopPath = $null } }; ")
+        f.write("if ($DesktopPath) { try { ")
+        f.write("$Shortcut = $WshShell.CreateShortcut($DesktopPath + '\\AI Interview Assistant.lnk'); ")
+        f.write("$Shortcut.TargetPath = '%~dp0py\\pythonw.exe'; ")
+        f.write("$Shortcut.Arguments = '\\\"%~dp0launcher.py\\\"'; ")
         f.write("$Shortcut.WorkingDirectory = '%~dp0'; ")
         f.write("$Shortcut.IconLocation = '%~dp0app.ico'; ")
-        f.write("$Shortcut.Save()\"\n")
+        f.write("$Shortcut.Save() ")
+        f.write("} catch {} }\"\n")
         f.write("\n")
-        f.write("echo Starting AI Interview Assistant (Obfuscated & Portable)...\n")
-        f.write("start \"\" \".\\python_env\\python.exe\" launcher.py\n")
+        f.write("echo Starting AI Interview Assistant (Obfuscated and Portable)...\n")
+        f.write("start \"\" \".\\py\\pythonw.exe\" launcher.py\n")
 
     # 11. Cleanup temp directory
     print("Cleaning up temporary build files...")
     shutil.rmtree(temp_dir)
     
+    # 12. Create ZIP archive of the release folder
+    print("Creating ZIP archive of the release folder...")
+    zip_output_path = os.path.join(dist_dir, "AI_Assistant")
+    if os.path.exists(zip_output_path + ".zip"):
+        os.remove(zip_output_path + ".zip")
+    shutil.make_archive(zip_output_path, 'zip', dist_dir, "AI_Assistant")
+    
     print("\n" + "="*50)
     print("BUILD SUCCESSFUL!")
     print(f"Release directory: {app_release_dir}")
+    print(f"Created ZIP package: {zip_output_path}.zip")
     print("="*50)
 
 if __name__ == "__main__":
